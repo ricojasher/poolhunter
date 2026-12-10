@@ -3,10 +3,13 @@ import { base } from 'viem/chains';
 import httpServer from 'http';
 import fs from 'fs';
 
-const pub = createPublicClient({ chain: base, transport: http(process.env.BASE_RPC_URL!, { timeout: 20000 }) });
+const pub = createPublicClient({ chain: base, transport: http(process.env.BASE_RPC_URL!, { timeout: 20000, retryCount: 0 }) });
 const TARGET = getAddress(process.env.TARGET_TOKEN!);
-const CHUNK = BigInt(process.env.CHUNK_SIZE || '500');
-const HOURS = BigInt(process.env.HOURS_BACK || '12');
+const CHUNK = BigInt(process.env.CHUNK_SIZE || '10');
+const HOURS = BigInt(process.env.HOURS_BACK || '6');
+const DELAY_MS = Number(process.env.DELAY_MS || '600');
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const FACTORIES: Record<string, string> = {
   '0x33128a8fc17869897dce68ed026d694621f6fdfd': 'UniswapV3',
@@ -31,6 +34,20 @@ const POOL_ABI = parseAbi([
 
 type SwapLeg = { pool: Address; block: string; logIndex: number; a0: bigint; a1: bigint };
 
+async function safeGetLogs(fromBlock: bigint, toBlock: bigint) {
+  while (true) {
+    try {
+      return await pub.getLogs({ events: SWAPS, fromBlock, toBlock });
+    } catch (e: any) {
+      if (e?.status === 429 || String(e?.message).includes('429')) {
+        await sleep(5000);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
 async function main() {
   const latest = await pub.getBlockNumber();
   const totalBlocks = HOURS * 1800n;
@@ -41,7 +58,7 @@ async function main() {
 
   for (let from = start; from <= latest; from += CHUNK) {
     const to = from + CHUNK - 1n > latest ? latest : from + CHUNK - 1n;
-    const logs = await pub.getLogs({ events: SWAPS, fromBlock: from, toBlock: to });
+    const logs = await safeGetLogs(from, to);
 
     for (const l of logs) {
       if (!l.transactionHash) continue;
@@ -53,10 +70,11 @@ async function main() {
       txMap.set(l.transactionHash, list);
     }
 
-    if ((from - start) % (CHUNK * 4n) === 0n) {
+    if ((from - start) % (CHUNK * 10n) === 0n) {
       const pct = Number(((from - start) * 100n) / (totalBlocks || 1n));
       console.log(`SCANNING | ${pct}% | txs=${txMap.size}`);
     }
+    await sleep(DELAY_MS);
   }
 
   const multiTxs: [Hex, SwapLeg[]][] = [];
@@ -73,8 +91,8 @@ async function main() {
   const poolList = Array.from(candidatePools);
   const meta = new Map<Address, { t0: Address; t1: Address; dex: string; fee: number | null; tickSpacing: number | null }>();
 
-  for (let offset = 0; offset < poolList.length; offset += 200) {
-    const batch = poolList.slice(offset, offset + 200);
+  for (let offset = 0; offset < poolList.length; offset += 100) {
+    const batch = poolList.slice(offset, offset + 100);
     const contracts = batch.flatMap((address) => [
       { address, abi: POOL_ABI, functionName: 'token0' as const },
       { address, abi: POOL_ABI, functionName: 'token1' as const },
@@ -97,6 +115,7 @@ async function main() {
         });
       }
     }
+    await sleep(DELAY_MS);
   }
 
   const hits = new Map<Address, { txHash: Hex; block: string }[]>();
