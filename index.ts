@@ -1,4 +1,4 @@
-import { createPublicClient, http, parseAbi, parseAbiItem, getAddress, type Address, type Hex } from 'viem';
+import { createPublicClient, http, parseAbi, parseAbiItem, getAddress, formatUnits, type Address, type Hex } from 'viem';
 import { base } from 'viem/chains';
 import httpServer from 'http';
 import fs from 'fs';
@@ -32,7 +32,13 @@ const POOL_ABI = parseAbi([
   'function tickSpacing() view returns (int24)',
 ]);
 
-type SwapLeg = { pool: Address; block: string; logIndex: number; a0: bigint; a1: bigint };
+const ERC20_ABI = parseAbi([
+  'function balanceOf(address) view returns (uint256)',
+  'function decimals() view returns (uint8)',
+  'function symbol() view returns (string)',
+]);
+
+type SwapLeg = { pool: Address; block: bigint; logIndex: number; a0: bigint; a1: bigint };
 
 async function safeGetLogs(fromBlock: bigint, toBlock: bigint) {
   while (true) {
@@ -49,7 +55,8 @@ async function safeGetLogs(fromBlock: bigint, toBlock: bigint) {
 }
 
 async function main() {
-  const latest = await pub.getBlockNumber();
+  const head = await pub.getBlock();
+  const latest = head.number;
   const totalBlocks = HOURS * 1800n;
   const start = latest > totalBlocks ? latest - totalBlocks : 0n;
   const txMap = new Map<Hex, SwapLeg[]>();
@@ -66,13 +73,12 @@ async function main() {
       const a0 = a.amount0 !== undefined ? BigInt(a.amount0) : BigInt(a.amount0In) - BigInt(a.amount0Out);
       const a1 = a.amount1 !== undefined ? BigInt(a.amount1) : BigInt(a.amount1In) - BigInt(a.amount1Out);
       const list = txMap.get(l.transactionHash) || [];
-      list.push({ pool: getAddress(l.address), block: l.blockNumber.toString(), logIndex: l.logIndex, a0, a1 });
+      list.push({ pool: getAddress(l.address), block: l.blockNumber, logIndex: l.logIndex, a0, a1 });
       txMap.set(l.transactionHash, list);
     }
 
     if ((from - start) % (CHUNK * 10n) === 0n) {
-      const pct = Number(((from - start) * 100n) / (totalBlocks || 1n));
-      console.log(`SCANNING | ${pct}% | txs=${txMap.size}`);
+      console.log(`SCANNING | ${Number(((from - start) * 100n) / (totalBlocks || 1n))}% | txs=${txMap.size}`);
     }
     await sleep(DELAY_MS);
   }
@@ -91,22 +97,24 @@ async function main() {
   const poolList = Array.from(candidatePools);
   const meta = new Map<Address, { t0: Address; t1: Address; dex: string; fee: number | null; tickSpacing: number | null }>();
 
-  for (let offset = 0; offset < poolList.length; offset += 100) {
-    const batch = poolList.slice(offset, offset + 100);
-    const contracts = batch.flatMap((address) => [
-      { address, abi: POOL_ABI, functionName: 'token0' as const },
-      { address, abi: POOL_ABI, functionName: 'token1' as const },
-      { address, abi: POOL_ABI, functionName: 'factory' as const },
-      { address, abi: POOL_ABI, functionName: 'fee' as const },
-      { address, abi: POOL_ABI, functionName: 'tickSpacing' as const },
-    ]);
+  for (let i = 0; i < poolList.length; i += 100) {
+    const batch = poolList.slice(i, i + 100);
+    const res = await pub.multicall({
+      contracts: batch.flatMap((address) => [
+        { address, abi: POOL_ABI, functionName: 'token0' as const },
+        { address, abi: POOL_ABI, functionName: 'token1' as const },
+        { address, abi: POOL_ABI, functionName: 'factory' as const },
+        { address, abi: POOL_ABI, functionName: 'fee' as const },
+        { address, abi: POOL_ABI, functionName: 'tickSpacing' as const },
+      ]),
+      allowFailure: true,
+    });
 
-    const res = await pub.multicall({ contracts, allowFailure: true });
-    for (let i = 0; i < batch.length; i++) {
-      const [r0, r1, rf, rfee, rts] = res.slice(i * 5, i * 5 + 5);
+    for (let j = 0; j < batch.length; j++) {
+      const [r0, r1, rf, rfee, rts] = res.slice(j * 5, j * 5 + 5);
       if (r0.status === 'success' && r1.status === 'success') {
         const fAddr = rf.status === 'success' ? rf.result.toLowerCase() : '';
-        meta.set(batch[i], {
+        meta.set(batch[j], {
           t0: getAddress(r0.result),
           t1: getAddress(r1.result),
           dex: FACTORIES[fAddr] || fAddr || 'Unknown',
@@ -118,7 +126,7 @@ async function main() {
     await sleep(DELAY_MS);
   }
 
-  const hits = new Map<Address, { txHash: Hex; block: string }[]>();
+  const hits = new Map<Address, { txHash: Hex; block: bigint }[]>();
 
   for (const [txHash, legs] of multiTxs) {
     const firstTok = meta.get(legs[0].pool);
@@ -138,16 +146,71 @@ async function main() {
     }
   }
 
-  const out = [...hits.entries()]
-    .map(([pool, txs]) => {
-      const m = meta.get(pool)!;
-      return { pool, dex: m.dex, fee: m.fee, tickSpacing: m.tickSpacing, token0: m.t0, token1: m.t1, mevCount: txs.length, txs };
-    })
-    .sort((a, b) => b.mevCount - a.mevCount);
+  // Fetch token0 & token1 balances, decimals, and symbols for passing TARGET pools only
+  const activePools = Array.from(hits.keys());
+  const uniqueTokens = Array.from(new Set(activePools.flatMap((p) => [meta.get(p)!.t0, meta.get(p)!.t1])));
 
-  fs.writeFileSync('mev_pools.json', JSON.stringify(out, null, 2));
-  console.log(`HUNTER_DONE | activeMevPools=${out.length}`);
-  console.log(JSON.stringify(out.slice(0, 15), null, 2));
+  const tokInfoRes = await pub.multicall({
+    contracts: uniqueTokens.flatMap((address) => [
+      { address, abi: ERC20_ABI, functionName: 'symbol' as const },
+      { address, abi: ERC20_ABI, functionName: 'decimals' as const },
+    ]),
+    allowFailure: true,
+  });
+
+  const tokInfo = new Map<Address, { sym: string; dec: number }>();
+  for (let i = 0; i < uniqueTokens.length; i++) {
+    const [rs, rd] = tokInfoRes.slice(i * 2, i * 2 + 2);
+    tokInfo.set(uniqueTokens[i], {
+      sym: rs.status === 'success' ? rs.result : 'UNK',
+      dec: rd.status === 'success' ? Number(rd.result) : 18,
+    });
+  }
+
+  const balRes = await pub.multicall({
+    contracts: activePools.flatMap((p) => {
+      const m = meta.get(p)!;
+      return [
+        { address: m.t0, abi: ERC20_ABI, functionName: 'balanceOf' as const, args: [p] },
+        { address: m.t1, abi: ERC20_ABI, functionName: 'balanceOf' as const, args: [p] },
+      ];
+    }),
+    allowFailure: true,
+  });
+
+  const ranked = activePools
+    .map((pool, i) => {
+      const m = meta.get(pool)!;
+      const [b0r, b1r] = balRes.slice(i * 2, i * 2 + 2);
+      const b0 = b0r.status === 'success' ? b0r.result : 0n;
+      const b1 = b1r.status === 'success' ? b1r.result : 0n;
+      const i0 = tokInfo.get(m.t0)!;
+      const i1 = tokInfo.get(m.t1)!;
+      const targetBal = m.t0 === TARGET ? b0 : b1;
+      const txs = hits.get(pool)!;
+
+      return {
+        pool,
+        dex: m.dex,
+        pair: `${i0.sym}/${i1.sym}`,
+        fee: m.fee,
+        tickSpacing: m.tickSpacing,
+        token0: m.t0,
+        token1: m.t1,
+        sortScore: targetBal * 2n,
+        liquidity: {
+          token0: `${Number(formatUnits(b0, i0.dec)).toFixed(4)} ${i0.sym}`,
+          token1: `${Number(formatUnits(b1, i1.dec)).toFixed(4)} ${i1.sym}`,
+        },
+        mevCount: txs.length,
+        mevTimestamps: txs.map((t) => Number(head.timestamp - (latest - t.block) * 2n)),
+      };
+    })
+    .sort((a, b) => (b.sortScore > a.sortScore ? 1 : b.sortScore < a.sortScore ? -1 : 0))
+    .map(({ sortScore, ...rest }, idx) => ({ rank: idx + 1, ...rest }));
+
+  fs.writeFileSync('mev_pools.json', JSON.stringify(ranked, null, 2));
+  console.log(`HUNTER_DONE | activeMevPools=${ranked.length}`);
 
   httpServer.createServer((_, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Disposition': 'attachment; filename="mev_pools.json"' });
