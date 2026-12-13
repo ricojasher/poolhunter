@@ -54,6 +54,15 @@ async function safeGetLogs(fromBlock: bigint, toBlock: bigint) {
   }
 }
 
+async function batchedMulticall(contracts: any[], size = 150) {
+  const out: any[] = [];
+  for (let i = 0; i < contracts.length; i += size) {
+    out.push(...(await pub.multicall({ contracts: contracts.slice(i, i + size), allowFailure: true })));
+    await sleep(DELAY_MS);
+  }
+  return out;
+}
+
 async function main() {
   const head = await pub.getBlock();
   const latest = head.number;
@@ -95,38 +104,34 @@ async function main() {
   }
 
   const poolList = Array.from(candidatePools);
+  const metaRes = await batchedMulticall(
+    poolList.flatMap((address) => [
+      { address, abi: POOL_ABI, functionName: 'token0' },
+      { address, abi: POOL_ABI, functionName: 'token1' },
+      { address, abi: POOL_ABI, functionName: 'factory' },
+      { address, abi: POOL_ABI, functionName: 'fee' },
+      { address, abi: POOL_ABI, functionName: 'tickSpacing' },
+    ]),
+    250
+  );
+
   const meta = new Map<Address, { t0: Address; t1: Address; dex: string; fee: number | null; tickSpacing: number | null }>();
-
-  for (let i = 0; i < poolList.length; i += 100) {
-    const batch = poolList.slice(i, i + 100);
-    const res = await pub.multicall({
-      contracts: batch.flatMap((address) => [
-        { address, abi: POOL_ABI, functionName: 'token0' as const },
-        { address, abi: POOL_ABI, functionName: 'token1' as const },
-        { address, abi: POOL_ABI, functionName: 'factory' as const },
-        { address, abi: POOL_ABI, functionName: 'fee' as const },
-        { address, abi: POOL_ABI, functionName: 'tickSpacing' as const },
-      ]),
-      allowFailure: true,
-    });
-
-    for (let j = 0; j < batch.length; j++) {
-      const [r0, r1, rf, rfee, rts] = res.slice(j * 5, j * 5 + 5);
-      if (r0.status === 'success' && r1.status === 'success') {
-        const fAddr = rf.status === 'success' ? rf.result.toLowerCase() : '';
-        meta.set(batch[j], {
-          t0: getAddress(r0.result),
-          t1: getAddress(r1.result),
-          dex: FACTORIES[fAddr] || fAddr || 'Unknown',
-          fee: rfee.status === 'success' ? Number(rfee.result) : null,
-          tickSpacing: rts.status === 'success' ? Number(rts.result) : null,
-        });
-      }
+  for (let i = 0; i < poolList.length; i++) {
+    const [r0, r1, rf, rfee, rts] = metaRes.slice(i * 5, i * 5 + 5);
+    if (r0.status === 'success' && r1.status === 'success') {
+      const fAddr = rf.status === 'success' ? rf.result.toLowerCase() : '';
+      meta.set(poolList[i], {
+        t0: getAddress(r0.result),
+        t1: getAddress(r1.result),
+        dex: FACTORIES[fAddr] || fAddr || 'Unknown',
+        fee: rfee.status === 'success' ? Number(rfee.result) : null,
+        tickSpacing: rts.status === 'success' ? Number(rts.result) : null,
+      });
     }
-    await sleep(DELAY_MS);
   }
 
   const hits = new Map<Address, { txHash: Hex; block: bigint }[]>();
+  const lastPriceInTarget = new Map<Address, number>(); // pairedToken -> price in TARGET units
 
   for (const [txHash, legs] of multiTxs) {
     const firstTok = meta.get(legs[0].pool);
@@ -138,6 +143,15 @@ async function main() {
     const tokenOut = last.a0 < 0n ? lastTok.t0 : lastTok.t1;
     if (tokenIn !== tokenOut) continue;
 
+    for (const leg of legs) {
+      const pt = meta.get(leg.pool);
+      if (!pt || (pt.t0 !== TARGET && pt.t1 !== TARGET)) continue;
+      const other = pt.t0 === TARGET ? pt.t1 : pt.t0;
+      const tAmt = Math.abs(Number(pt.t0 === TARGET ? leg.a0 : leg.a1));
+      const oAmt = Math.abs(Number(pt.t0 === TARGET ? leg.a1 : leg.a0));
+      if (oAmt > 0 && tAmt > 0) lastPriceInTarget.set(other, tAmt / oAmt);
+    }
+
     for (const p of new Set(legs.map((x) => x.pool))) {
       const pt = meta.get(p);
       if (pt && (pt.t0 === TARGET || pt.t1 === TARGET)) {
@@ -146,17 +160,16 @@ async function main() {
     }
   }
 
-  // Fetch token0 & token1 balances, decimals, and symbols for passing TARGET pools only
   const activePools = Array.from(hits.keys());
   const uniqueTokens = Array.from(new Set(activePools.flatMap((p) => [meta.get(p)!.t0, meta.get(p)!.t1])));
 
-  const tokInfoRes = await pub.multicall({
-    contracts: uniqueTokens.flatMap((address) => [
-      { address, abi: ERC20_ABI, functionName: 'symbol' as const },
-      { address, abi: ERC20_ABI, functionName: 'decimals' as const },
+  const tokInfoRes = await batchedMulticall(
+    uniqueTokens.flatMap((address) => [
+      { address, abi: ERC20_ABI, functionName: 'symbol' },
+      { address, abi: ERC20_ABI, functionName: 'decimals' },
     ]),
-    allowFailure: true,
-  });
+    200
+  );
 
   const tokInfo = new Map<Address, { sym: string; dec: number }>();
   for (let i = 0; i < uniqueTokens.length; i++) {
@@ -167,16 +180,16 @@ async function main() {
     });
   }
 
-  const balRes = await pub.multicall({
-    contracts: activePools.flatMap((p) => {
+  const balRes = await batchedMulticall(
+    activePools.flatMap((p) => {
       const m = meta.get(p)!;
       return [
-        { address: m.t0, abi: ERC20_ABI, functionName: 'balanceOf' as const, args: [p] },
-        { address: m.t1, abi: ERC20_ABI, functionName: 'balanceOf' as const, args: [p] },
+        { address: m.t0, abi: ERC20_ABI, functionName: 'balanceOf', args: [p] },
+        { address: m.t1, abi: ERC20_ABI, functionName: 'balanceOf', args: [p] },
       ];
     }),
-    allowFailure: true,
-  });
+    200
+  );
 
   const ranked = activePools
     .map((pool, i) => {
@@ -186,7 +199,13 @@ async function main() {
       const b1 = b1r.status === 'success' ? b1r.result : 0n;
       const i0 = tokInfo.get(m.t0)!;
       const i1 = tokInfo.get(m.t1)!;
-      const targetBal = m.t0 === TARGET ? b0 : b1;
+
+      const isT0 = m.t0 === TARGET;
+      const targetRaw = Number(isT0 ? b0 : b1);
+      const otherRaw = Number(isT0 ? b1 : b0);
+      const otherAddr = isT0 ? m.t1 : m.t0;
+      const rate = lastPriceInTarget.get(otherAddr);
+      const totalLiqInTarget = (targetRaw + (rate ? otherRaw * rate : targetRaw)) / 10 ** (isT0 ? i0.dec : i1.dec);
       const txs = hits.get(pool)!;
 
       return {
@@ -197,7 +216,7 @@ async function main() {
         tickSpacing: m.tickSpacing,
         token0: m.t0,
         token1: m.t1,
-        sortScore: targetBal * 2n,
+        totalLiquidityWeth: Number(totalLiqInTarget.toFixed(4)),
         liquidity: {
           token0: `${Number(formatUnits(b0, i0.dec)).toFixed(4)} ${i0.sym}`,
           token1: `${Number(formatUnits(b1, i1.dec)).toFixed(4)} ${i1.sym}`,
@@ -206,8 +225,8 @@ async function main() {
         mevTimestamps: txs.map((t) => Number(head.timestamp - (latest - t.block) * 2n)),
       };
     })
-    .sort((a, b) => (b.sortScore > a.sortScore ? 1 : b.sortScore < a.sortScore ? -1 : 0))
-    .map(({ sortScore, ...rest }, idx) => ({ rank: idx + 1, ...rest }));
+    .sort((a, b) => b.totalLiquidityWeth - a.totalLiquidityWeth)
+    .map((item, idx) => ({ rank: idx + 1, ...item }));
 
   fs.writeFileSync('mev_pools.json', JSON.stringify(ranked, null, 2));
   console.log(`HUNTER_DONE | activeMevPools=${ranked.length}`);
