@@ -1,13 +1,14 @@
 import { createPublicClient, http, parseAbi, parseAbiItem, getAddress, formatUnits, type Address, type Hex } from 'viem';
 import { base } from 'viem/chains';
+import httpServer from 'http';
 import fs from 'fs';
 
 const pub = createPublicClient({ chain: base, transport: http(process.env.BASE_RPC_URL!, { timeout: 20000, retryCount: 0 }) });
 const TARGET = getAddress(process.env.TARGET_TOKEN!);
 const CHUNK = BigInt(process.env.CHUNK_SIZE || '50');
 const HOURS = BigInt(process.env.HOURS_BACK || '24');
-const DELAY_MS = Number(process.env.DELAY_MS || '400');
-const MIN_WETH = Number(process.env.MIN_WETH || '0.34'); // ~$500 minimum pool liquidity
+const DELAY_MS = Number(process.env.DELAY_MS || '600');
+const MIN_WETH = Number(process.env.MIN_WETH || '0.34');
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -291,6 +292,11 @@ async function main() {
 
   fs.writeFileSync('mev_pools.json', JSON.stringify(ranked, null, 2));
   console.log(`HUNTER_DONE | activeMevPools=${ranked.length}`);
+
+  httpServer.createServer((_, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Disposition': 'attachment; filename="mev_pools.json"' });
+    res.end(fs.readFileSync('mev_pools.json'));
+  }).listen(Number(process.env.PORT || 3000), () => console.log('READY_FOR_DOWNLOAD'));
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
