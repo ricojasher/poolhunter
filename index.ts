@@ -1,4 +1,100 @@
-const multiTxs: [Hex, SwapLeg[]][] = [];
+import { createPublicClient, http, parseAbi, parseAbiItem, getAddress, formatUnits, type Address, type Hex } from 'viem';
+import { base } from 'viem/chains';
+import httpServer from 'http';
+import fs from 'fs';
+
+const pub = createPublicClient({ chain: base, transport: http(process.env.BASE_RPC_URL!, { timeout: 20000, retryCount: 0 }) });
+const TARGET = getAddress(process.env.TARGET_TOKEN!);
+const CHUNK = BigInt(process.env.CHUNK_SIZE || '10');
+const HOURS = BigInt(process.env.HOURS_BACK || '24');
+const MIN_USD = Number(process.env.MIN_LIQ_USD || '500');
+const DELAY_MS = Number(process.env.DELAY_MS || '600');
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const FACTORIES: Record<string, string> = {
+  '0x33128a8fc17869897dce68ed026d694621f6fdfd': 'UniswapV3',
+  '0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865': 'PancakeSwapV3',
+  '0x5e7bb104d84c7cb9b682aac2f3d509f5f406809a': 'AerodromeSlipstream',
+  '0x9cb220581b91b0c83223012fe69688b92ad07a76': 'AerodromeSlipstream',
+  '0x420dd381b31aef6683db6b902084cb0ffece40da': 'AerodromeV2',
+};
+
+const SWAPS = [
+  parseAbiItem('event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)'),
+  parseAbiItem('event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint128 protocolFeesToken0, uint128 protocolFeesToken1)'),
+  parseAbiItem('event Swap(address indexed sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, address indexed to)'),
+];
+
+const POOL_ABI = parseAbi([
+  'function token0() view returns (address)',
+  'function token1() view returns (address)',
+  'function factory() view returns (address)',
+  'function fee() view returns (uint24)',
+  'function tickSpacing() view returns (int24)',
+]);
+
+const ERC20_ABI = parseAbi([
+  'function balanceOf(address) view returns (uint256)',
+  'function decimals() view returns (uint8)',
+  'function symbol() view returns (string)',
+]);
+
+type SwapLeg = { pool: Address; block: bigint; logIndex: number; a0: bigint; a1: bigint };
+
+async function safeGetLogs(fromBlock: bigint, toBlock: bigint) {
+  while (true) {
+    try {
+      return await pub.getLogs({ events: SWAPS, fromBlock, toBlock });
+    } catch (e: any) {
+      if (e?.status === 429 || String(e?.message).includes('429')) {
+        await sleep(5000);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+async function batchedMulticall(contracts: any[], size = 150) {
+  const out: any[] = [];
+  for (let i = 0; i < contracts.length; i += size) {
+    out.push(...(await pub.multicall({ contracts: contracts.slice(i, i + size), allowFailure: true })));
+    await sleep(DELAY_MS);
+  }
+  return out;
+}
+
+async function main() {
+  const head = await pub.getBlock();
+  const latest = head.number;
+  const totalBlocks = HOURS * 1800n;
+  const start = latest > totalBlocks ? latest - totalBlocks : 0n;
+  const txMap = new Map<Hex, SwapLeg[]>();
+
+  console.log(`HUNTER_START | target=${TARGET} | hours=${HOURS} | minUsd=$${MIN_USD} | blocks=${start}..${latest}`);
+
+  for (let from = start; from <= latest; from += CHUNK) {
+    const to = from + CHUNK - 1n > latest ? latest : from + CHUNK - 1n;
+    const logs = await safeGetLogs(from, to);
+
+    for (const l of logs) {
+      if (!l.transactionHash) continue;
+      const a = l.args as any;
+      const a0 = a.amount0 !== undefined ? BigInt(a.amount0) : BigInt(a.amount0In) - BigInt(a.amount0Out);
+      const a1 = a.amount1 !== undefined ? BigInt(a.amount1) : BigInt(a.amount1In) - BigInt(a.amount1Out);
+      const list = txMap.get(l.transactionHash) || [];
+      list.push({ pool: getAddress(l.address), block: l.blockNumber, logIndex: l.logIndex, a0, a1 });
+      txMap.set(l.transactionHash, list);
+    }
+
+    if ((from - start) % (CHUNK * 20n) === 0n) {
+      console.log(`SCANNING | ${Number(((from - start) * 100n) / (totalBlocks || 1n))}% | txs=${txMap.size}`);
+    }
+    await sleep(DELAY_MS);
+  }
+
+  const multiTxs: [Hex, SwapLeg[]][] = [];
   const candidatePools = new Set<Address>();
 
   for (const [txHash, legs] of txMap) {
@@ -99,7 +195,6 @@ const multiTxs: [Hex, SwapLeg[]][] = [];
     200
   );
 
-  // Derive live WETH/USD price from Base USDC (0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913)
   const usdcRate = lastPriceInTarget.get(getAddress('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'));
   const wethUsd = usdcRate ? 1 / (usdcRate * 1e12) : 1500;
   const minTargetLiq = MIN_USD / wethUsd;
