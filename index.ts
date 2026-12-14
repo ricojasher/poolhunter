@@ -5,9 +5,9 @@ import fs from 'fs';
 
 const pub = createPublicClient({ chain: base, transport: http(process.env.BASE_RPC_URL!, { timeout: 20000, retryCount: 0 }) });
 const TARGET = getAddress(process.env.TARGET_TOKEN!);
-const CHUNK = BigInt(process.env.CHUNK_SIZE || '50');
+const CHUNK = BigInt(process.env.CHUNK_SIZE || '10');
 const HOURS = BigInt(process.env.HOURS_BACK || '24');
-const DELAY_MS = Number(process.env.DELAY_MS || '600');
+const DELAY_MS = Number(process.env.DELAY_MS || '350');
 const MIN_WETH = Number(process.env.MIN_WETH || '0.34');
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -41,7 +41,7 @@ const ERC20_ABI = parseAbi([
   'function symbol() view returns (string)',
 ]);
 
-type RawSwap = { block: bigint; txHash: Hex; a0: bigint; a1: bigint };
+type BlockSwap = { pool: Address; txHash: Hex; a0: bigint; a1: bigint };
 
 async function safeGetLogs(fromBlock: bigint, toBlock: bigint) {
   let step = toBlock - fromBlock + 1n;
@@ -57,7 +57,7 @@ async function safeGetLogs(fromBlock: bigint, toBlock: bigint) {
       const msg = String(e?.message || '');
       if (e?.status === 429 || msg.includes('429')) {
         await sleep(5000);
-      } else if (step > 5n && (msg.includes('10000') || msg.includes('limit') || msg.includes('range'))) {
+      } else if (step > 2n && (msg.includes('10000') || msg.includes('limit') || msg.includes('range'))) {
         step = step / 2n;
       } else {
         throw e;
@@ -82,7 +82,7 @@ async function main() {
   const totalBlocks = HOURS * 1800n;
   const start = latest > totalBlocks ? latest - totalBlocks : 0n;
 
-  const poolBlockMap = new Map<Address, Map<bigint, RawSwap[]>>();
+  const blockMap = new Map<bigint, BlockSwap[]>();
   console.log(`HUNTER_START | target=${TARGET} | blocks=${start}..${latest}`);
 
   for (let from = start; from <= latest; from += CHUNK) {
@@ -96,26 +96,30 @@ async function main() {
       const a1 = a.amount1 !== undefined ? BigInt(a.amount1) : BigInt(a.amount1In) - BigInt(a.amount1Out);
       if (a0 === 0n && a1 === 0n) continue;
 
-      const pool = getAddress(l.address);
-      let bMap = poolBlockMap.get(pool);
-      if (!bMap) { bMap = new Map(); poolBlockMap.set(pool, bMap); }
-      const list = bMap.get(l.blockNumber) || [];
-      list.push({ block: l.blockNumber, txHash: l.transactionHash, a0, a1 });
-      bMap.set(l.blockNumber, list);
+      const list = blockMap.get(l.blockNumber) || [];
+      list.push({ pool: getAddress(l.address), txHash: l.transactionHash, a0, a1 });
+      blockMap.set(l.blockNumber, list);
     }
 
     if ((from - start) % (CHUNK * 10n) === 0n) {
-      console.log(`SCANNING | ${Number(((from - start) * 100n) / (totalBlocks || 1n))}% | pools=${poolBlockMap.size}`);
+      console.log(`SCANNING | ${Number(((from - start) * 100n) / (totalBlocks || 1n))}% | blocksWithSwaps=${blockMap.size}`);
     }
     await sleep(DELAY_MS);
   }
 
-  const candidatePools = Array.from(poolBlockMap.entries())
-    .filter(([, bMap]) => Array.from(bMap.values()).some((swaps) => swaps.length >= 2))
-    .map(([pool]) => pool);
+  const activeBlocks: [bigint, BlockSwap[]][] = [];
+  const candidatePools = new Set<Address>();
 
+  for (const [block, swaps] of blockMap) {
+    const uniq = new Set(swaps.map((s) => s.pool));
+    if (uniq.size < 2) continue;
+    activeBlocks.push([block, swaps]);
+    uniq.forEach((p) => candidatePools.add(p));
+  }
+
+  const poolList = Array.from(candidatePools);
   const metaRes = await batchedMulticall(
-    candidatePools.flatMap((address) => [
+    poolList.flatMap((address) => [
       { address, abi: POOL_ABI, functionName: 'token0' },
       { address, abi: POOL_ABI, functionName: 'token1' },
       { address, abi: POOL_ABI, functionName: 'factory' },
@@ -125,23 +129,15 @@ async function main() {
     250
   );
 
-  const targetPools: Address[] = [];
   const meta = new Map<Address, { t0: Address; t1: Address; dex: string; factory: Address | null; fee: number | null; stable: boolean | null }>();
-
-  for (let i = 0; i < candidatePools.length; i++) {
+  for (let i = 0; i < poolList.length; i++) {
     const [r0, r1, rf, rfee, rstab] = metaRes.slice(i * 5, i * 5 + 5);
     if (r0.status !== 'success' || r1.status !== 'success') continue;
-    const t0 = getAddress(r0.result);
-    const t1 = getAddress(r1.result);
-    if (t0 !== TARGET && t1 !== TARGET) continue;
-
     const factory = rf.status === 'success' ? getAddress(rf.result) : null;
     const fLower = factory?.toLowerCase() || '';
-    const pool = candidatePools[i];
-    targetPools.push(pool);
-    meta.set(pool, {
-      t0,
-      t1,
+    meta.set(poolList[i], {
+      t0: getAddress(r0.result),
+      t1: getAddress(r1.result),
       dex: FACTORIES[fLower] || fLower || 'Unknown',
       factory,
       fee: rfee.status === 'success' ? Number(rfee.result) : null,
@@ -149,7 +145,78 @@ async function main() {
     });
   }
 
-  const v2Pools = targetPools.filter((p) => meta.get(p)!.fee === null);
+  const relevantBlocks = activeBlocks.filter(([, swaps]) =>
+    swaps.some((s) => {
+      const m = meta.get(s.pool);
+      return m && (m.t0 === TARGET || m.t1 === TARGET);
+    })
+  );
+
+  const txHashesToFetch = new Set<Hex>();
+  for (const [, swaps] of relevantBlocks) {
+    swaps.forEach((s) => txHashesToFetch.add(s.txHash));
+  }
+
+  const txFromMap = new Map<Hex, Address>();
+  const txList = Array.from(txHashesToFetch);
+  for (let i = 0; i < txList.length; i += 25) {
+    const batch = txList.slice(i, i + 25);
+    const txs = await Promise.all(batch.map((hash) => pub.getTransaction({ hash }).catch(() => null)));
+    txs.forEach((tx, idx) => { if (tx) txFromMap.set(batch[idx], getAddress(tx.from)); });
+    await sleep(DELAY_MS);
+  }
+
+  const hits = new Map<Address, bigint[]>();
+  const lastPriceInTarget = new Map<Address, number>();
+
+  for (const [block, swaps] of relevantBlocks) {
+    const bySender = new Map<Address, BlockSwap[]>();
+    for (const s of swaps) {
+      const sender = txFromMap.get(s.txHash);
+      if (!sender) continue;
+      const list = bySender.get(sender) || [];
+      list.push(s);
+      bySender.set(sender, list);
+
+      const pt = meta.get(s.pool);
+      if (pt && (pt.t0 === TARGET || pt.t1 === TARGET)) {
+        const other = pt.t0 === TARGET ? pt.t1 : pt.t0;
+        const tAmt = Math.abs(Number(pt.t0 === TARGET ? s.a0 : s.a1));
+        const oAmt = Math.abs(Number(pt.t0 === TARGET ? s.a1 : s.a0));
+        if (oAmt > 0 && tAmt > 0) lastPriceInTarget.set(other, tAmt / oAmt);
+      }
+    }
+
+    for (const senderSwaps of bySender.values()) {
+      const uniqPools = new Set(senderSwaps.map((s) => s.pool));
+      if (uniqPools.size < 2) continue;
+
+      let boughtTarget = false;
+      let soldTarget = false;
+      for (const s of senderSwaps) {
+        const pt = meta.get(s.pool);
+        if (!pt || (pt.t0 !== TARGET && pt.t1 !== TARGET)) continue;
+        const targetDelta = pt.t0 === TARGET ? s.a0 : s.a1;
+        if (targetDelta < 0n) boughtTarget = true;
+        if (targetDelta > 0n) soldTarget = true;
+      }
+
+      if (boughtTarget && soldTarget) {
+        for (const p of uniqPools) {
+          const pt = meta.get(p);
+          if (pt && (pt.t0 === TARGET || pt.t1 === TARGET)) {
+            const list = hits.get(p) || [];
+            list.push(block);
+            hits.set(p, list);
+          }
+        }
+      }
+    }
+  }
+
+  const activePools = Array.from(hits.keys());
+
+  const v2Pools = activePools.filter((p) => meta.get(p)!.fee === null);
   if (v2Pools.length > 0) {
     const v2FeeRes = await batchedMulticall(
       v2Pools.map((p) => {
@@ -169,62 +236,7 @@ async function main() {
     });
   }
 
-  const txHashesToFetch = new Set<Hex>();
-  for (const pool of targetPools) {
-    for (const swaps of poolBlockMap.get(pool)!.values()) {
-      if (swaps.length >= 2) swaps.forEach((s) => txHashesToFetch.add(s.txHash));
-    }
-  }
-
-  const txFromMap = new Map<Hex, Address>();
-  const txList = Array.from(txHashesToFetch);
-  for (let i = 0; i < txList.length; i += 25) {
-    const batch = txList.slice(i, i + 25);
-    const txs = await Promise.all(batch.map((hash) => pub.getTransaction({ hash }).catch(() => null)));
-    txs.forEach((tx, idx) => { if (tx) txFromMap.set(batch[idx], getAddress(tx.from)); });
-    await sleep(DELAY_MS);
-  }
-
-  const hits = new Map<Address, bigint[]>();
-  const lastPriceInTarget = new Map<Address, number>();
-
-  for (const pool of targetPools) {
-    const pt = meta.get(pool)!;
-    const other = pt.t0 === TARGET ? pt.t1 : pt.t0;
-
-    for (const [block, swaps] of poolBlockMap.get(pool)!) {
-      for (const s of swaps) {
-        const tAmt = Math.abs(Number(pt.t0 === TARGET ? s.a0 : s.a1));
-        const oAmt = Math.abs(Number(pt.t0 === TARGET ? s.a1 : s.a0));
-        if (oAmt > 0 && tAmt > 0) lastPriceInTarget.set(other, tAmt / oAmt);
-      }
-
-      if (swaps.length < 2) continue;
-
-      const bySender = new Map<Address, { boughtTarget: boolean; soldTarget: boolean }>();
-      for (const s of swaps) {
-        const sender = txFromMap.get(s.txHash);
-        if (!sender) continue;
-        const targetDelta = pt.t0 === TARGET ? s.a0 : s.a1;
-        const state = bySender.get(sender) || { boughtTarget: false, soldTarget: false };
-        if (targetDelta < 0n) state.boughtTarget = true;
-        if (targetDelta > 0n) state.soldTarget = true;
-        bySender.set(sender, state);
-      }
-
-      for (const state of bySender.values()) {
-        if (state.boughtTarget && state.soldTarget) {
-          const list = hits.get(pool) || [];
-          list.push(block);
-          hits.set(pool, list);
-        }
-      }
-    }
-  }
-
-  const activePools = Array.from(hits.keys());
   const uniqueTokens = Array.from(new Set(activePools.flatMap((p) => [meta.get(p)!.t0, meta.get(p)!.t1])));
-
   const tokInfoRes = await batchedMulticall(
     uniqueTokens.flatMap((address) => [
       { address, abi: ERC20_ABI, functionName: 'symbol' },
